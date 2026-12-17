@@ -4,3 +4,14 @@
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Secrets and local data
+.env
+.cache/
+data/
+
+# Python
+.venv
+__pycache__/
+*.pyc
+.venv.nosync/

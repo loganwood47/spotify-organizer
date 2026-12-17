@@ -60,18 +60,16 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 ## Build & Test
 
-_Add your build and test commands here_
-
 ```bash
-# Example:
-# npm install
-# npm test
+uv sync                          # .venv is a symlink to .venv.nosync (keeps iCloud from hiding .pth files)
+uv run spotify-organizer login   # Spotify PKCE login; token in .cache/token.json
+uv run spotify-organizer sync    # Liked Songs + playlists -> data/library.sqlite
+uv run spotify-organizer stats
+uv run ruff format --check . && uv run ruff check . && uv run pytest -q
 ```
 
-## Architecture Overview
+## Constraints
 
-_Add a brief overview of your project architecture_
-
-## Conventions & Patterns
-
-_Add your project-specific conventions here_
+- New Spotify apps get no audio-features, audio-analysis, recommendations, or artist genres. Taste signals come from external tags and audio embeddings.
+- Never modify existing Spotify playlists. Write suggestions only to new playlists, after user approval.
+- No JIRA key in branches or commits for this repo.
