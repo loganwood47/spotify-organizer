@@ -17,7 +17,7 @@ AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SCOPES = "user-library-read playlist-read-private playlist-modify-private"
-TOKEN_PATH = Path(".cache/token.json")
+TOKEN_PATH = Path(".cache.nosync/token.json")
 
 
 class AuthError(RuntimeError):

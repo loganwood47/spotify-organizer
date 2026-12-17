@@ -7,11 +7,9 @@
 
 # Secrets and local data
 .env
-.cache/
-data/
+*.nosync/
 
 # Python
 .venv
 __pycache__/
 *.pyc
-.venv.nosync/

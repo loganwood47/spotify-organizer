@@ -62,8 +62,8 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 ```bash
 uv sync                          # .venv is a symlink to .venv.nosync (keeps iCloud from hiding .pth files)
-uv run spotify-organizer login   # Spotify PKCE login; token in .cache/token.json
-uv run spotify-organizer sync    # Liked Songs + playlists -> data/library.sqlite
+uv run spotify-organizer login   # Spotify PKCE login; token in .cache.nosync/token.json
+uv run spotify-organizer sync    # Liked Songs + playlists -> data.nosync/library.sqlite
 uv run spotify-organizer stats
 uv run ruff format --check . && uv run ruff check . && uv run pytest -q
 ```
@@ -73,3 +73,4 @@ uv run ruff format --check . && uv run ruff check . && uv run pytest -q
 - New Spotify apps get no audio-features, audio-analysis, recommendations, or artist genres. Taste signals come from external tags and audio embeddings.
 - Never modify existing Spotify playlists. Write suggestions only to new playlists, after user approval.
 - No JIRA key in branches or commits for this repo.
+- Local state lives in `*.nosync` dirs so iCloud (which syncs ~/Documents) skips them.

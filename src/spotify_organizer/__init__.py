@@ -51,7 +51,7 @@ def main() -> None:
         from spotify_organizer.auth import login
 
         login()
-        print("Logged in. Token saved to .cache/token.json.")
+        print("Logged in. Token saved to .cache.nosync/token.json.")
     elif args.command == "sync":
         from spotify_organizer.api import Spotify
         from spotify_organizer.db import connect

@@ -4,7 +4,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path("data/library.sqlite")
+DB_PATH = Path("data.nosync/library.sqlite")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tracks (
