@@ -3,7 +3,8 @@
 For each track we store:
 - a Discogs-EffNet embedding (mean of frame embeddings, 1280 floats),
 - the top Discogs styles from the genre_discogs400 head,
-- BPM and key.
+- BPM and key,
+- mood, theme, and instrument probabilities from Essentia classification heads.
 
 The Essentia models are licensed CC BY-NC-SA 4.0 (non-commercial use only).
 """
@@ -24,6 +25,10 @@ MODELS_URL = "https://essentia.upf.edu/models"
 EFFNET = "feature-extractors/discogs-effnet/discogs-effnet-bs64-1.pb"
 STYLES = "classification-heads/genre_discogs400/genre_discogs400-discogs-effnet-1.pb"
 STYLES_META = "classification-heads/genre_discogs400/genre_discogs400-discogs-effnet-1.json"
+HEAD = "classification-heads/{0}/{0}-discogs-effnet-1"
+# Binary heads store the positive class. Multi-label heads store every class with a prefix.
+MOOD_HEADS = ["mood_aggressive", "mood_happy", "mood_sad", "mood_party", "mood_relaxed", "danceability"]
+MULTI_HEADS = {"mtg_jamendo_moodtheme": "theme", "mtg_jamendo_instrument": "inst"}
 EMBEDDING_MODEL = "discogs-effnet"
 TOP_STYLES = 5
 
@@ -41,9 +46,17 @@ CREATE TABLE IF NOT EXISTS audio_analysis (
     key            TEXT,
     scale          TEXT,
     key_strength   REAL,
-    styles         TEXT        -- JSON list of [style, probability], best first
+    styles         TEXT,       -- JSON list of [style, probability], best first
+    moods          TEXT        -- JSON {name: probability}, e.g. aggressive, theme:summer, inst:piano
 );
 """
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(audio_analysis)")}
+    if "moods" not in columns:  # Databases created before mood heads were added.
+        conn.execute("ALTER TABLE audio_analysis ADD COLUMN moods TEXT")
 
 
 def _model_file(relative: str) -> Path:
@@ -110,6 +123,20 @@ class Analyzer:
             output="PartitionedCall:0",
         )
         self.style_names = json.loads(_model_file(STYLES_META).read_text())["classes"]
+        self.heads = []  # (model, class index or None for all, output names)
+        for name in MOOD_HEADS + list(MULTI_HEADS):
+            meta = json.loads(_model_file(HEAD.format(name) + ".json").read_text())
+            model = es.TensorflowPredict2D(
+                graphFilename=str(_model_file(HEAD.format(name) + ".pb")),
+                input=meta["schema"]["inputs"][0]["name"],
+                output=meta["schema"]["outputs"][0]["name"],
+            )
+            classes = meta["classes"]
+            if name in MULTI_HEADS:
+                self.heads.append((model, None, [f"{MULTI_HEADS[name]}:{c}" for c in classes]))
+            else:
+                positive = next(i for i, c in enumerate(classes) if not c.startswith(("not_", "non_")))
+                self.heads.append((model, positive, [classes[positive]]))
         self.rhythm = es.RhythmExtractor2013(method="multifeature")
         self.key = es.KeyExtractor(profileType="edma")  # Profile tuned for electronic music.
 
@@ -119,6 +146,11 @@ class Analyzer:
         embedding = frames.mean(axis=0).astype(np.float32)
         style_probs = self.styles_head(frames).mean(axis=0)
         top = np.argsort(style_probs)[::-1][:TOP_STYLES]
+        moods = {}
+        for model, positive, names in self.heads:
+            probs = model(frames).mean(axis=0)
+            values = probs if positive is None else probs[[positive]]
+            moods.update({n: round(float(v), 4) for n, v in zip(names, values, strict=True)})
 
         audio44 = self.es.MonoLoader(filename=str(path), sampleRate=44100)()
         bpm, _, bpm_confidence, _, _ = self.rhythm(audio44)
@@ -130,13 +162,23 @@ class Analyzer:
             "scale": scale,
             "key_strength": float(key_strength),
             "styles": json.dumps([[self.style_names[i], round(float(style_probs[i]), 4)] for i in top]),
+            "moods": json.dumps(moods),
         }
 
 
 def analyze_tracks(conn: sqlite3.Connection, track_ids: list[str]) -> None:
-    """Analyze each downloaded preview that has no embedding yet."""
-    conn.executescript(SCHEMA)
-    done = {r[0] for r in conn.execute("SELECT track_id FROM embeddings WHERE model = ?", (EMBEDDING_MODEL,))}
+    """Analyze each downloaded preview that has no complete analysis yet."""
+    ensure_schema(conn)
+    done = {
+        r[0]
+        for r in conn.execute(
+            """
+            SELECT e.track_id FROM embeddings e JOIN audio_analysis a ON a.track_id = e.track_id
+            WHERE e.model = ? AND a.moods IS NOT NULL
+            """,
+            (EMBEDDING_MODEL,),
+        )
+    }
     todo = [t for t in track_ids if t not in done and (AUDIO_DIR / f"{t}.mp3").exists()]
     print(f"Analyzing {len(todo)} previews ({len(done)} already analyzed)")
     if not todo:
@@ -156,8 +198,8 @@ def analyze_tracks(conn: sqlite3.Connection, track_ids: list[str]) -> None:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO audio_analysis
-                    (track_id, bpm, bpm_confidence, key, scale, key_strength, styles)
-                VALUES (:track_id, :bpm, :bpm_confidence, :key, :scale, :key_strength, :styles)
+                    (track_id, bpm, bpm_confidence, key, scale, key_strength, styles, moods)
+                VALUES (:track_id, :bpm, :bpm_confidence, :key, :scale, :key_strength, :styles, :moods)
                 """,
                 {"track_id": track_id, **info},
             )

@@ -12,11 +12,10 @@ High-ranked candidates are suggestions to review, not only errors.
 import json
 import random
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
-
-KNN = 5
 
 
 @dataclass
@@ -25,7 +24,9 @@ class TrackSet:
     candidates: list[str]
 
 
-def select_tracks(conn: sqlite3.Connection, playlist: str, sample: int, days: int, seed: int) -> TrackSet:
+def select_tracks(
+    conn: sqlite3.Connection, playlist: str, sample: int | None, days: int, seed: int
+) -> TrackSet:
     positives = [
         r[0]
         for r in conn.execute(
@@ -48,7 +49,9 @@ def select_tracks(conn: sqlite3.Connection, playlist: str, sample: int, days: in
         )
         if r[0] not in excluded
     ]
-    return TrackSet(positives, random.Random(seed).sample(recent, min(sample, len(recent))))
+    if sample is None or sample >= len(recent):
+        return TrackSet(positives, recent)
+    return TrackSet(positives, random.Random(seed).sample(recent, sample))
 
 
 def load_embeddings(conn: sqlite3.Connection, track_ids: list[str], model: str) -> dict[str, np.ndarray]:
@@ -61,15 +64,6 @@ def load_embeddings(conn: sqlite3.Connection, track_ids: list[str], model: str) 
     return {t: v / np.linalg.norm(v) for t, v in vectors.items()}
 
 
-def score(seeds: np.ndarray, candidates: np.ndarray, method: str) -> np.ndarray:
-    """Cosine similarity of each candidate to the seed tracks. Inputs are L2-normalized rows."""
-    if method == "centroid":
-        centroid = seeds.mean(axis=0)
-        return candidates @ (centroid / np.linalg.norm(centroid))
-    sims = candidates @ seeds.T
-    return np.sort(sims, axis=1)[:, -KNN:].mean(axis=1)
-
-
 def auc(scores: np.ndarray, labels: np.ndarray) -> float:
     """Probability that a random positive ranks above a random negative."""
     pos, neg = scores[labels], scores[~labels]
@@ -77,49 +71,38 @@ def auc(scores: np.ndarray, labels: np.ndarray) -> float:
 
 
 def cross_validate(
-    vectors: dict[str, np.ndarray], tracks: TrackSet, folds: int, seed: int
+    signal_fn: Callable[[list[str], list[str]], dict[str, np.ndarray]],
+    positives: list[str],
+    negatives: list[str],
+    folds: int,
+    seed: int,
 ) -> dict[str, dict[str, float]]:
-    positives = [t for t in tracks.positives if t in vectors]
-    negatives = [t for t in tracks.candidates if t in vectors]
+    """Hide each fold of positives among the negatives; score how well each signal ranks them back.
+
+    signal_fn(seeds, candidates) returns {signal name: scores}, higher is better.
+    """
+    positives = list(positives)
     random.Random(seed).shuffle(positives)
-    neg_matrix = np.stack([vectors[t] for t in negatives])
     results: dict[str, dict[str, list[float]]] = {}
     for f in range(folds):
         hidden = positives[f::folds]
-        seeds = np.stack([vectors[t] for t in positives if t not in set(hidden)])
-        candidates = np.vstack([np.stack([vectors[t] for t in hidden]), neg_matrix])
+        seeds = [t for t in positives if t not in set(hidden)]
         labels = np.array([True] * len(hidden) + [False] * len(negatives))
         k = len(hidden)
-        for method in ("centroid", "knn"):
-            s = score(seeds, candidates, method)
+        for name, s in signal_fn(seeds, hidden + negatives).items():
             top = np.argsort(s)[::-1]
-            m = results.setdefault(method, {"r_precision": [], "recall_at_50": [], "auc": []})
+            m = results.setdefault(name, {"r_precision": [], "recall_at_50": [], "auc": []})
             m["r_precision"].append(labels[top[:k]].mean())
             m["recall_at_50"].append(labels[top[:50]].sum() / k)
             m["auc"].append(auc(s, labels))
-    baseline = len(positives) / folds / (len(positives) / folds + len(negatives))
-    summary = {method: {name: float(np.mean(v)) for name, v in m.items()} for method, m in results.items()}
-    summary["random"] = {"r_precision": baseline, "recall_at_50": 50 / (len(negatives) + k), "auc": 0.5}
+    k = len(positives) / folds
+    summary = {name: {metric: float(np.mean(v)) for metric, v in m.items()} for name, m in results.items()}
+    summary["random"] = {
+        "r_precision": k / (k + len(negatives)),
+        "recall_at_50": 50 / (len(negatives) + k),
+        "auc": 0.5,
+    }
     return summary
-
-
-def suggestions(conn: sqlite3.Connection, vectors: dict[str, np.ndarray], tracks: TrackSet, n: int) -> list:
-    """Rank candidates by kNN similarity to all positives."""
-    positives = np.stack([vectors[t] for t in tracks.positives if t in vectors])
-    candidates = [t for t in tracks.candidates if t in vectors]
-    s = score(positives, np.stack([vectors[t] for t in candidates]), "knn")
-    ranked = sorted(zip(candidates, s, strict=True), key=lambda x: -x[1])[:n]
-    rows = []
-    for track_id, sim in ranked:
-        r = conn.execute(
-            """
-            SELECT t.name, t.artists, a.bpm, a.key, a.scale, a.styles
-            FROM tracks t JOIN audio_analysis a ON a.track_id = t.id WHERE t.id = ?
-            """,
-            (track_id,),
-        ).fetchone()
-        rows.append((float(sim), r))
-    return rows
 
 
 def style_profile(conn: sqlite3.Connection, track_ids: list[str], n: int = 10) -> list[tuple[str, int]]:

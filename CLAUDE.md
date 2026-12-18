@@ -65,7 +65,8 @@ uv sync                          # .venv is a symlink to .venv.nosync (keeps iCl
 uv run spotify-organizer login   # Spotify PKCE login; token in .cache.nosync/token.json
 uv run spotify-organizer sync    # Liked Songs + playlists -> data.nosync/library.sqlite
 uv run spotify-organizer stats
-uv run spotify-organizer experiment --playlist "Disco Vibes"   # embedding holdout eval
+uv run spotify-organizer suggest --playlist "Disco Vibes"   # eval signals + save a review round
+uv run spotify-organizer review 1=add "2=no:too harsh"      # record verdicts for the latest round
 uv run ruff format --check . && uv run ruff check . && uv run pytest -q
 ```
 

@@ -1,4 +1,4 @@
-"""Command line: `spotify-organizer login | sync | stats | experiment`."""
+"""Command line: `spotify-organizer login | sync | stats | suggest | review`."""
 
 import argparse
 import json
@@ -42,14 +42,18 @@ def stats() -> None:
         print(f"  {row['tracks']:>5} {row['liked']:>5}  {row['name']}")
 
 
-def run_experiment(playlist: str, sample: int, days: int, seed: int, folds: int) -> None:
-    from spotify_organizer import experiment as ex
-    from spotify_organizer.audio import EMBEDDING_MODEL, analyze_tracks, download_previews
+def suggest(playlist: str, days: int, folds: int, seed: int) -> None:
+    import numpy as np
+
+    from spotify_organizer import rank
+    from spotify_organizer.audio import analyze_tracks, download_previews
+    from spotify_organizer.clap import embed_tracks
     from spotify_organizer.db import connect
     from spotify_organizer.deezer import match_tracks
+    from spotify_organizer.experiment import auc, cross_validate, select_tracks
 
     conn = connect()
-    tracks = ex.select_tracks(conn, playlist, sample, days, seed)
+    tracks = select_tracks(conn, playlist, None, days, seed)
     every = tracks.positives + tracks.candidates
     print(
         f"{playlist}: {len(tracks.positives)} tracks. Candidates: {len(tracks.candidates)} likes ({days}d)."
@@ -57,25 +61,49 @@ def run_experiment(playlist: str, sample: int, days: int, seed: int, folds: int)
     match_tracks(conn, every)
     download_previews(conn, every)
     analyze_tracks(conn, every)
+    clap = embed_tracks(conn, every)
+    lib = rank.Library.load(conn, every, playlist, clap)
 
-    vectors = ex.load_embeddings(conn, every, EMBEDDING_MODEL)
-    n_pos = sum(t in vectors for t in tracks.positives)
-    n_neg = sum(t in vectors for t in tracks.candidates)
-    print(f"\nEmbedded: {n_pos} positives, {n_neg} candidates. {folds}-fold cross-validation:")
-    print(f"  {'method':<9} {'R-precision':>11} {'recall@50':>10} {'AUC':>6}")
-    for method, m in ex.cross_validate(vectors, tracks, folds, seed).items():
-        print(f"  {method:<9} {m['r_precision']:>11.2f} {m['recall_at_50']:>10.2f} {m['auc']:>6.2f}")
+    positives = [t for t in tracks.positives if t in lib.ids()]
+    negatives = [t for t in tracks.candidates if t in lib.ids()]
 
-    print(f"\n{playlist}: most common top Discogs style")
-    for style, count in ex.style_profile(conn, [t for t in tracks.positives if t in vectors]):
-        print(f"  {count:>4}  {style}")
+    def cv_signals(seeds: list[str], cands: list[str]) -> dict:
+        sig = rank.signals(lib, seeds, cands)
+        sig["low_harsh"] = -sig.pop("harsh")
+        return sig
 
-    print("\nTop candidates (kNN similarity to the playlist):")
-    for sim, r in ex.suggestions(conn, vectors, tracks, 20):
+    print(f"\n{folds}-fold holdout: {len(positives)} playlist tracks hidden among {len(negatives)} likes")
+    print(f"  {'signal':<10} {'R-precision':>11} {'recall@50':>10} {'AUC':>6}")
+    for name, m in cross_validate(cv_signals, positives, negatives, folds, seed).items():
+        print(f"  {name:<10} {m['r_precision']:>11.2f} {m['recall_at_50']:>10.2f} {m['auc']:>6.2f}")
+
+    labels = {t: v for t, v in rank.reviewed(conn, playlist).items() if t in lib.ids() and v != "borderline"}
+    if labels:
+        ids = list(labels)
+        truth = np.array([labels[t] != "no" for t in ids])
+        sig = cv_signals(positives, ids)
+        print(f"\nPrevious reviews ({truth.sum()} fit, {(~truth).sum()} no): AUC per signal")
+        print("  " + "  ".join(f"{name} {auc(v, truth):.2f}" for name, v in sig.items()))
+
+    picks = rank.build_round(conn, lib, playlist, tracks.positives, tracks.candidates)
+    number = rank.save_round(conn, playlist, picks)
+    print(f"\nRound {number} for {playlist}. Record with: spotify-organizer review 1=add 2=no:too dark ...")
+    for pos, p in enumerate(picks, start=1):
+        r = conn.execute(
+            """
+            SELECT t.name, t.artists, a.bpm, a.styles FROM tracks t
+            JOIN audio_analysis a ON a.track_id = t.id WHERE t.id = ?
+            """,
+            (p["track_id"],),
+        ).fetchone()
         artists = ", ".join(a["name"] for a in json.loads(r["artists"]))
-        style = json.loads(r["styles"])[0][0]
-        key = f"{r['key']}{r['scale'][:3]}"
-        print(f"  {sim:.3f}  {r['bpm']:>5.1f} {key:<6} {artists} - {r['name']}  [{style}]")
+        style = json.loads(r["styles"])[0][0].split("---")[-1]
+        s = p["signals"]
+        rank_note = f"rank {p['rank'] + 1}" if p["rank"] is not None else ""
+        print(
+            f"  {pos:>2}. {p['kind']:<8} harsh {s['harsh']:.2f} vibe {s.get('vibe', 0):+.3f} "
+            f"{r['bpm']:>5.1f}  {artists} - {r['name']}  [{style}] {rank_note}"
+        )
 
 
 def main() -> None:
@@ -85,12 +113,16 @@ def main() -> None:
     commands.add_parser("login", help="Log in to Spotify")
     commands.add_parser("sync", help="Copy Liked Songs and playlists into SQLite")
     commands.add_parser("stats", help="Show library counts")
-    ex = commands.add_parser("experiment", help="Test audio embeddings on one playlist")
-    ex.add_argument("--playlist", default="Disco Vibes")
-    ex.add_argument("--sample", type=int, default=200, help="Number of recent likes to use as candidates")
-    ex.add_argument("--days", type=int, default=365, help="Sample likes added within this many days")
-    ex.add_argument("--seed", type=int, default=0)
-    ex.add_argument("--folds", type=int, default=5)
+    sg = commands.add_parser("suggest", help="Evaluate signals and save a round of suggestions to review")
+    sg.add_argument("--playlist", default="Disco Vibes")
+    sg.add_argument("--days", type=int, default=365, help="Use likes added within this many days")
+    sg.add_argument("--folds", type=int, default=5)
+    sg.add_argument("--seed", type=int, default=0)
+    rv = commands.add_parser("review", help="Record reviews for the latest suggestion round")
+    rv.add_argument(
+        "entries", nargs="+", help="POSITION=VERDICT[:note]; verdict: add|borderline|fit_dislike|no"
+    )
+    rv.add_argument("--playlist", default="Disco Vibes")
     args = parser.parse_args()
 
     if args.command == "login":
@@ -106,7 +138,13 @@ def main() -> None:
         sp, conn = Spotify(), connect()
         print(f"Liked songs: {sync_liked(sp, conn)}")
         sync_playlists(sp, conn)
-    elif args.command == "experiment":
-        run_experiment(args.playlist, args.sample, args.days, args.seed, args.folds)
+    elif args.command == "suggest":
+        suggest(args.playlist, args.days, args.folds, args.seed)
+    elif args.command == "review":
+        from spotify_organizer.db import connect
+        from spotify_organizer.rank import record_reviews
+
+        number = record_reviews(connect(), args.playlist, args.entries)
+        print(f"Recorded {len(args.entries)} reviews for round {number}.")
     else:
         stats()

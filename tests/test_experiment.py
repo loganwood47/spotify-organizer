@@ -1,6 +1,6 @@
 import numpy as np
 
-from spotify_organizer.experiment import TrackSet, auc, cross_validate
+from spotify_organizer.experiment import auc, cross_validate
 
 
 def test_auc_perfect_and_tied():
@@ -9,17 +9,14 @@ def test_auc_perfect_and_tied():
     assert auc(np.array([0.5, 0.5, 0.5, 0.5]), labels) == 0.5
 
 
-def test_cross_validate_separable_clusters_score_high():
-    rng = np.random.default_rng(0)
+def test_cross_validate_scores_each_signal():
+    good = {f"p{i}": 1.0 for i in range(20)} | {f"n{i}": 0.0 for i in range(40)}
 
-    def unit(center):
-        v = center + rng.normal(0, 0.05, 8)
-        return v / np.linalg.norm(v)
+    def signal_fn(seeds, cands):
+        assert not set(seeds) & set(cands)  # Hidden tracks are never seeds.
+        return {"good": np.array([good[t] for t in cands]), "flat": np.zeros(len(cands))}
 
-    pos_c, neg_c = np.eye(8)[0], np.eye(8)[1]
-    vectors = {f"p{i}": unit(pos_c) for i in range(20)} | {f"n{i}": unit(neg_c) for i in range(40)}
-    tracks = TrackSet([f"p{i}" for i in range(20)], [f"n{i}" for i in range(40)])
-    result = cross_validate(vectors, tracks, folds=5, seed=0)
-    assert result["centroid"]["r_precision"] == 1.0
-    assert result["knn"]["auc"] == 1.0
+    result = cross_validate(signal_fn, [f"p{i}" for i in range(20)], [f"n{i}" for i in range(40)], 5, 0)
+    assert result["good"]["r_precision"] == 1.0 and result["good"]["auc"] == 1.0
+    assert result["flat"]["auc"] == 0.5
     assert 0 < result["random"]["r_precision"] < 0.2
