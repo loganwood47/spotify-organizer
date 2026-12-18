@@ -35,6 +35,17 @@ CREATE TABLE IF NOT EXISTS playlists (
     synced      INTEGER NOT NULL DEFAULT 0  -- 1 when items match snapshot_id
 );
 
+-- Human judgments of suggestions. Ground truth for evaluation.
+-- verdict: add | borderline | fit_dislike (vibe fits, user dislikes the song) | no
+CREATE TABLE IF NOT EXISTS reviews (
+    track_id    TEXT NOT NULL REFERENCES tracks(id),
+    playlist    TEXT NOT NULL,
+    verdict     TEXT NOT NULL CHECK (verdict IN ('add', 'borderline', 'fit_dislike', 'no')),
+    note        TEXT,
+    reviewed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (track_id, playlist)
+);
+
 CREATE TABLE IF NOT EXISTS playlist_items (
     playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
     position    INTEGER NOT NULL,
