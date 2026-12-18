@@ -1,14 +1,17 @@
 """Rank liked songs for a playlist, save suggestion rounds, and record reviews.
 
-Signals for each candidate (higher is better, except harshness):
-- effnet:  cosine similarity to the playlist centroid (Discogs-EffNet sound)
-- clap:    cosine similarity to the playlist centroid (CLAP sound)
-- vibe:    CLAP similarity to the playlist's vibe prompts minus the anti-vibe prompts
-- harsh:   Essentia "aggressive" probability. It is penalized only above the
-           playlist's own 90th percentile. High energy is fine. Harshness is not.
+Signals for each candidate:
+- effnet:  cosine similarity to the playlist centroid (Discogs-EffNet sound). Finds the neighborhood.
+- party:   mean of Essentia theme:party, theme:happy, theme:upbeat. Separates "sunny party" from
+           sad, chill, or ethereal tracks inside the neighborhood.
+- harsh:   Essentia "aggressive" probability. Penalized only above the playlist's 90th percentile.
+           High energy is fine (Favour scores 0.12). Harshness is not.
+- bpm:     penalized outside the playlist's 10th-90th percentile range (plus a small margin).
+           Detections with low confidence are not penalized, because they are often wrong.
 
-The weights are fixed by design, not fitted to the reviews: with ~20 reviews,
-fitted weights would overfit.
+Review rounds 1-2 chose these signals. CLAP text "vibe" prompts ranked sunny but slow tracks
+too high (AUC 0.37 on 38 reviews), so CLAP is not used. The weights are fixed, not fitted:
+with ~40 reviews, fitted weights would overfit.
 """
 
 import json
@@ -19,24 +22,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from spotify_organizer.audio import EMBEDDING_MODEL
-from spotify_organizer.clap import CLAP_MODEL, Clap
 from spotify_organizer.experiment import load_embeddings
 
-VIBES = {
-    "Disco Vibes": (
-        [
-            "sunny daytime pool party house music with a funky bassline",
-            "upbeat summer day club disco house with piano and groove",
-            "bright funky nu-disco with swing and warm chords",
-        ],
-        [
-            "dark heavy aggressive warehouse techno",
-            "harsh distorted bass house with aggressive stabs",
-            "sad melancholic downbeat electronic music",
-        ],
-    )
-}
+PARTY_THEMES = ("theme:party", "theme:happy", "theme:upbeat")
 HARSH_PERCENTILE = 90
+BPM_PERCENTILES, BPM_MARGIN, BPM_SCALE = (10, 90), 2.0, 4.0  # BPM_SCALE: BPM off-range per penalty unit
+MIN_BPM_CONFIDENCE = 2.0  # RhythmExtractor2013 confidence (0-5.3). Below this, BPM is unreliable.
 TOP, BOUNDARY = 15, 5
 BOUNDARY_RANKS = (30, 80)  # Boundary picks come from this rank range, evenly spaced.
 VERDICTS = ("add", "borderline", "fit_dislike", "no")
@@ -76,42 +67,28 @@ class Library:
     """Audio features of every track that has a complete analysis."""
 
     effnet: dict[str, np.ndarray]
-    clap: dict[str, np.ndarray]
-    harsh: dict[str, float]
-    vibe: dict[str, float]
+    moods: dict[str, dict[str, float]]
+    bpm: dict[str, tuple[float, float]]  # (bpm, confidence)
 
     @classmethod
-    def load(cls, conn: sqlite3.Connection, track_ids: list[str], playlist: str, clap: Clap | None):
+    def load(cls, conn: sqlite3.Connection, track_ids: list[str]) -> Library:
         effnet = load_embeddings(conn, track_ids, EMBEDDING_MODEL)
-        clap_vectors = load_embeddings(conn, track_ids, CLAP_MODEL)
-        placeholders = ",".join("?" * len(track_ids))
-        harsh = {
-            r[0]: json.loads(r[1])["aggressive"]
-            for r in conn.execute(
-                f"""
-                SELECT track_id, moods FROM audio_analysis
-                WHERE moods IS NOT NULL AND track_id IN ({placeholders})
-                """,
-                track_ids,
-            )
-        }
-        ids = set(effnet) & set(clap_vectors) & set(harsh)
-        vibe = {}
-        if playlist in VIBES:
-            clap = clap or Clap()
-            pos, neg = (clap.text(p) for p in VIBES[playlist])
-            for t in ids:
-                vibe[t] = float((pos @ clap_vectors[t]).mean() - (neg @ clap_vectors[t]).mean())
-        keep = lambda d: {t: d[t] for t in ids}  # noqa: E731
-        return cls(keep(effnet), keep(clap_vectors), keep(harsh), vibe)
+        rows = conn.execute(
+            f"""
+            SELECT track_id, moods, bpm, bpm_confidence FROM audio_analysis
+            WHERE moods IS NOT NULL AND track_id IN ({",".join("?" * len(track_ids))})
+            """,
+            track_ids,
+        ).fetchall()
+        rows = [r for r in rows if r[0] in effnet]
+        return cls(
+            {r[0]: effnet[r[0]] for r in rows},
+            {r[0]: json.loads(r[1]) for r in rows},
+            {r[0]: (r[2], r[3]) for r in rows},
+        )
 
     def ids(self) -> set[str]:
         return set(self.effnet)
-
-
-def _centroid_sim(vectors: dict[str, np.ndarray], seeds: list[str], cands: list[str]) -> np.ndarray:
-    centroid = np.mean([vectors[t] for t in seeds], axis=0)
-    return np.stack([vectors[t] for t in cands]) @ (centroid / np.linalg.norm(centroid))
 
 
 def _z(x: np.ndarray) -> np.ndarray:
@@ -119,20 +96,25 @@ def _z(x: np.ndarray) -> np.ndarray:
 
 
 def signals(lib: Library, seeds: list[str], cands: list[str]) -> dict[str, np.ndarray]:
-    """Raw signals plus the combined score for each candidate."""
+    """Raw signals, penalties, and the combined score for each candidate."""
+    centroid = np.mean([lib.effnet[t] for t in seeds], axis=0)
+    harsh = lambda ids: np.array([lib.moods[t]["aggressive"] for t in ids])  # noqa: E731
     out = {
-        "effnet": _centroid_sim(lib.effnet, seeds, cands),
-        "clap": _centroid_sim(lib.clap, seeds, cands),
-        "harsh": np.array([lib.harsh[t] for t in cands]),
+        "effnet": np.stack([lib.effnet[t] for t in cands]) @ (centroid / np.linalg.norm(centroid)),
+        "party": np.array([np.mean([lib.moods[t][k] for k in PARTY_THEMES]) for t in cands]),
+        "harsh": harsh(cands),
     }
-    seed_harsh = np.array([lib.harsh[t] for t in seeds])
-    limit, spread = np.percentile(seed_harsh, HARSH_PERCENTILE), seed_harsh.std() or 1.0
-    penalty = np.maximum(0.0, out["harsh"] - limit) / spread
-    combined = _z(out["effnet"]) + _z(out["clap"]) - penalty
-    if lib.vibe:
-        out["vibe"] = np.array([lib.vibe[t] for t in cands])
-        combined = combined + _z(out["vibe"])
-    out["combined"] = combined
+    seed_harsh = harsh(seeds)
+    harsh_limit = np.percentile(seed_harsh, HARSH_PERCENTILE)
+    out["harsh_penalty"] = np.maximum(0.0, out["harsh"] - harsh_limit) / (seed_harsh.std() or 1.0)
+
+    lo, hi = np.percentile([lib.bpm[t][0] for t in seeds], BPM_PERCENTILES)
+    lo, hi = lo - BPM_MARGIN, hi + BPM_MARGIN
+    bpm, confidence = np.array([lib.bpm[t] for t in cands]).T
+    off_range = np.maximum.reduce([np.zeros_like(bpm), lo - bpm, bpm - hi]) / BPM_SCALE
+    out["bpm_penalty"] = np.where(confidence >= MIN_BPM_CONFIDENCE, off_range, 0.0)
+
+    out["combined"] = _z(out["effnet"]) + _z(out["party"]) - out["harsh_penalty"] - out["bpm_penalty"]
     return out
 
 

@@ -47,7 +47,6 @@ def suggest(playlist: str, days: int, folds: int, seed: int) -> None:
 
     from spotify_organizer import rank
     from spotify_organizer.audio import analyze_tracks, download_previews
-    from spotify_organizer.clap import embed_tracks
     from spotify_organizer.db import connect
     from spotify_organizer.deezer import match_tracks
     from spotify_organizer.experiment import auc, cross_validate, select_tracks
@@ -61,8 +60,7 @@ def suggest(playlist: str, days: int, folds: int, seed: int) -> None:
     match_tracks(conn, every)
     download_previews(conn, every)
     analyze_tracks(conn, every)
-    clap = embed_tracks(conn, every)
-    lib = rank.Library.load(conn, every, playlist, clap)
+    lib = rank.Library.load(conn, every)
 
     positives = [t for t in tracks.positives if t in lib.ids()]
     negatives = [t for t in tracks.candidates if t in lib.ids()]
@@ -70,6 +68,8 @@ def suggest(playlist: str, days: int, folds: int, seed: int) -> None:
     def cv_signals(seeds: list[str], cands: list[str]) -> dict:
         sig = rank.signals(lib, seeds, cands)
         sig["low_harsh"] = -sig.pop("harsh")
+        sig["in_bpm_range"] = -sig.pop("bpm_penalty")
+        del sig["harsh_penalty"]
         return sig
 
     print(f"\n{folds}-fold holdout: {len(positives)} playlist tracks hidden among {len(negatives)} likes")
@@ -101,7 +101,7 @@ def suggest(playlist: str, days: int, folds: int, seed: int) -> None:
         s = p["signals"]
         rank_note = f"rank {p['rank'] + 1}" if p["rank"] is not None else ""
         print(
-            f"  {pos:>2}. {p['kind']:<8} harsh {s['harsh']:.2f} vibe {s.get('vibe', 0):+.3f} "
+            f"  {pos:>2}. {p['kind']:<8} harsh {s['harsh']:.2f} party {s['party']:.2f} "
             f"{r['bpm']:>5.1f}  {artists} - {r['name']}  [{style}] {rank_note}"
         )
 

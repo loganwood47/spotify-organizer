@@ -111,7 +111,11 @@ def download_previews(conn: sqlite3.Connection, track_ids: list[str], dz: Deezer
 
 class Analyzer:
     def __init__(self) -> None:
+        import essentia
         import essentia.standard as es
+
+        # TensorflowPredict logs "No network created" once per frame. It is noise.
+        essentia.log.warningActive = False
 
         self.es = es
         self.effnet = es.TensorflowPredictEffnetDiscogs(
