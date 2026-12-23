@@ -1,4 +1,4 @@
-"""Command line: `spotify-organizer login | sync | stats | suggest | review`."""
+"""Command line: `spotify-organizer login | sync | stats | suggest | review | export | analyze`."""
 
 import argparse
 import json
@@ -118,6 +118,11 @@ def main() -> None:
     sg.add_argument("--days", type=int, default=365, help="Use likes added within this many days")
     sg.add_argument("--folds", type=int, default=5)
     sg.add_argument("--seed", type=int, default=0)
+    exp = commands.add_parser(
+        "export", help="Add approved suggestions to a private '<playlist> – suggestions'"
+    )
+    exp.add_argument("--playlist", default="Disco Vibes")
+    commands.add_parser("analyze", help="Match, download, and analyze every liked song (slow, resumable)")
     rv = commands.add_parser("review", help="Record reviews for the latest suggestion round")
     rv.add_argument(
         "entries", nargs="+", help="POSITION=VERDICT[:note]; verdict: add|borderline|fit_dislike|no"
@@ -140,6 +145,25 @@ def main() -> None:
         sync_playlists(sp, conn)
     elif args.command == "suggest":
         suggest(args.playlist, args.days, args.folds, args.seed)
+    elif args.command == "export":
+        from spotify_organizer.api import Spotify
+        from spotify_organizer.db import connect
+        from spotify_organizer.export import export_approved, suggestions_name
+
+        url, added = export_approved(Spotify(), connect(), args.playlist)
+        print(f"Added {added} tracks to {suggestions_name(args.playlist)!r}: {url}")
+    elif args.command == "analyze":
+        from spotify_organizer.audio import analyze_tracks, download_previews
+        from spotify_organizer.db import connect
+        from spotify_organizer.deezer import match_tracks
+
+        conn = connect()
+        every = [r[0] for r in conn.execute("SELECT track_id FROM liked ORDER BY added_at DESC")]
+        every += [r[0] for r in conn.execute("SELECT DISTINCT track_id FROM playlist_items")]
+        every = list(dict.fromkeys(every))
+        match_tracks(conn, every)
+        download_previews(conn, every)
+        analyze_tracks(conn, every)
     elif args.command == "review":
         from spotify_organizer.db import connect
         from spotify_organizer.rank import record_reviews

@@ -16,23 +16,28 @@ class Spotify:
         self._http = httpx.Client(base_url=BASE_URL, timeout=30)
 
     def get(self, path: str, params: dict | None = None) -> dict:
+        return self._request("GET", path, params=params)
+
+    def post(self, path: str, body: dict) -> dict:
+        return self._request("POST", path, json=body)
+
+    def _request(self, method: str, path: str, **kwargs) -> dict:
         for attempt in range(MAX_RETRIES):
-            response = self._http.get(
-                path,
-                params=params,
-                headers={"Authorization": f"Bearer {access_token()}"},
+            response = self._http.request(
+                method, path, headers={"Authorization": f"Bearer {access_token()}"}, **kwargs
             )
-            if response.status_code == 429:
+            if response.status_code == 429:  # Not processed, so a retry is safe for every method.
                 wait = int(response.headers.get("Retry-After", "5"))
                 print(f"Rate limited. Waiting {wait}s.")
                 time.sleep(wait)
                 continue
-            if response.status_code >= 500 and attempt < MAX_RETRIES - 1:
+            # A POST that failed with 5xx may still have been applied. Do not retry it.
+            if method == "GET" and response.status_code >= 500 and attempt < MAX_RETRIES - 1:
                 time.sleep(2**attempt)
                 continue
             response.raise_for_status()
             return response.json()
-        raise RuntimeError(f"GET {path} failed after {MAX_RETRIES} attempts")
+        raise RuntimeError(f"{method} {path} failed after {MAX_RETRIES} attempts")
 
     def paginate(self, path: str, limit: int = 50) -> Iterator[dict]:
         """Yield each item of a paged endpoint, following `next` links."""
