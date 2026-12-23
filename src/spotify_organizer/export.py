@@ -1,6 +1,10 @@
 """Write approved suggestions to a separate private Spotify playlist.
 
 Existing playlists are never changed. Running again adds only new approvals.
+
+Known issue (2026-12): Spotify returns public=true for the new playlist, even though it was created
+with public=false. A later PUT {public: false} returns 200 but changes nothing. Check visibility
+in the Spotify app.
 """
 
 import sqlite3
