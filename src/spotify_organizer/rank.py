@@ -1,9 +1,10 @@
 """Rank liked songs for a playlist, save suggestion rounds, and record reviews.
 
 Signals for each candidate:
-- effnet:  cosine similarity to the playlist centroid (Discogs-EffNet sound). Finds the neighborhood.
-- party:   mean of Essentia theme:party, theme:happy, theme:upbeat. Separates "sunny party" from
-           sad, chill, or ethereal tracks inside the neighborhood.
+- effnet:  cosine similarity to the playlist centroid, after subtracting the library mean from all
+           vectors (Discogs-EffNet sound). Without centering, every playlist in a house-heavy library
+           points at "house", and all playlists get the same suggestions. Centering raised holdout AUC
+           on Disco Vibes 0.82->0.87, Sunny Day Vibes 0.69->0.77, Latin House 0.83->0.87.
 - harsh:   Essentia "aggressive" probability. Penalized only above the playlist's 90th percentile.
            High energy is fine (Favour scores 0.12). Harshness is not.
 - bpm:     penalized outside the playlist's 10th-90th percentile range (plus a small margin).
@@ -13,6 +14,8 @@ Signals for each candidate:
            Throwback picks (likes older than 3 years, ranked without recency) keep old songs that
            still work in each round.
 
+A "party" mood term (theme:party/happy/upbeat) helped Disco Vibes before centering. After
+centering it lowered holdout AUC on all three playlists, so it is not used.
 Review rounds 1-2 chose these signals. CLAP text "vibe" prompts ranked sunny but slow tracks
 too high (AUC 0.37 on 38 reviews), so CLAP is not used. The weights are fixed, not fitted:
 with ~40 reviews, fitted weights would overfit.
@@ -22,17 +25,17 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
 from spotify_organizer.audio import EMBEDDING_MODEL
 from spotify_organizer.experiment import load_embeddings
 
-PARTY_THEMES = ("theme:party", "theme:happy", "theme:upbeat")
 HARSH_PERCENTILE = 90
 BPM_PERCENTILES, BPM_MARGIN, BPM_SCALE = (10, 90), 2.0, 4.0  # BPM_SCALE: BPM off-range per penalty unit
 MIN_BPM_CONFIDENCE = 2.0  # RhythmExtractor2013 confidence (0-5.3). Below this, BPM is unreliable.
-RECENCY_HALF_LIFE, RECENCY_WEIGHT = 3.0, 2.0  # years; weight in z-score units of the vibe score
+RECENCY_HALF_LIFE, RECENCY_WEIGHT = 3.0, 1.0  # years; weight in z-score units (1.0: best would-add AUC)
 TOP, BOUNDARY, THROWBACK = 15, 5, 2
 BOUNDARY_RANKS = (30, 80)  # Boundary picks come from this rank range, evenly spaced.
 VERDICTS = ("add", "borderline", "fit_dislike", "no")
@@ -111,6 +114,11 @@ class Library:
     def ids(self) -> set[str]:
         return set(self.effnet)
 
+    @cached_property
+    def center(self) -> np.ndarray:
+        """Mean EffNet vector of the loaded tracks: the sound that all of them share."""
+        return np.mean(list(self.effnet.values()), axis=0)
+
 
 def _z(x: np.ndarray) -> np.ndarray:
     return (x - x.mean()) / (x.std() or 1.0)
@@ -118,11 +126,15 @@ def _z(x: np.ndarray) -> np.ndarray:
 
 def signals(lib: Library, seeds: list[str], cands: list[str]) -> dict[str, np.ndarray]:
     """Raw signals, penalties, and the combined score for each candidate."""
-    centroid = np.mean([lib.effnet[t] for t in seeds], axis=0)
+
+    def unit(x: np.ndarray) -> np.ndarray:
+        norm = np.linalg.norm(x, axis=-1, keepdims=True)
+        return x / np.where(norm == 0, 1.0, norm)
+
+    centroid = unit(np.mean([lib.effnet[t] for t in seeds], axis=0) - lib.center)
     harsh = lambda ids: np.array([lib.moods[t]["aggressive"] for t in ids])  # noqa: E731
     out = {
-        "effnet": np.stack([lib.effnet[t] for t in cands]) @ (centroid / np.linalg.norm(centroid)),
-        "party": np.array([np.mean([lib.moods[t][k] for k in PARTY_THEMES]) for t in cands]),
+        "effnet": unit(np.stack([lib.effnet[t] for t in cands]) - lib.center) @ centroid,
         "harsh": harsh(cands),
     }
     seed_harsh = harsh(seeds)
@@ -135,7 +147,7 @@ def signals(lib: Library, seeds: list[str], cands: list[str]) -> dict[str, np.nd
     off_range = np.maximum.reduce([np.zeros_like(bpm), lo - bpm, bpm - hi]) / BPM_SCALE
     out["bpm_penalty"] = np.where(confidence >= MIN_BPM_CONFIDENCE, off_range, 0.0)
 
-    out["vibe"] = _z(out["effnet"]) + _z(out["party"]) - out["harsh_penalty"] - out["bpm_penalty"]
+    out["vibe"] = _z(out["effnet"]) - out["harsh_penalty"] - out["bpm_penalty"]
     out["recency"] = 2.0 ** (-np.array([lib.age[t] for t in cands]) / RECENCY_HALF_LIFE)
     out["combined"] = out["vibe"] + RECENCY_WEIGHT * out["recency"]
     return out
@@ -207,7 +219,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 def save_round(conn: sqlite3.Connection, playlist: str, picks: list[dict]) -> int:
     ensure_schema(conn)
     last = conn.execute("SELECT MAX(round) FROM suggestions WHERE playlist = ?", (playlist,)).fetchone()[0]
-    number = (last or 1) + 1  # Round 1 was reviewed before rounds were saved.
+    if last is None:  # Disco Vibes round 1 was reviewed before rounds were saved.
+        last = 1 if conn.execute("SELECT 1 FROM reviews WHERE playlist = ?", (playlist,)).fetchone() else 0
+    number = last + 1
     with conn:
         conn.executemany(
             """

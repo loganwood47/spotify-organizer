@@ -33,10 +33,7 @@ def test_song_key_keeps_remixes_distinct():
 def make_lib(
     harsh: dict[str, float], bpm: dict[str, tuple[float, float]], age: dict[str, float] | None = None
 ) -> Library:
-    moods = {
-        t: {"aggressive": h, "theme:party": 0.1, "theme:happy": 0.1, "theme:upbeat": 0.1}
-        for t, h in harsh.items()
-    }
+    moods = {t: {"aggressive": h} for t, h in harsh.items()}
     age = {t: 1.0 for t in harsh} | (age or {})
     return Library({t: np.array([1.0, 0.0]) for t in harsh}, moods, bpm, age)
 
@@ -103,6 +100,7 @@ def test_build_round_adds_best_old_fits_as_throwbacks(tmp_path: Path, monkeypatc
         {"new": 0.1} | {t: 6.0 for t in ids if t.startswith("old")},
     )
     lib.effnet = {t: np.array([np.cos(a), np.sin(a)]) for t, a in angle.items()}
+    lib.center = np.zeros(2)  # Test throwback selection only, not centering.
     picks = rank.build_round(conn, lib, "P", ["seed"], ids[1:])
     assert [(p["track_id"], p["kind"]) for p in picks] == [
         ("new", "top"),  # Lower vibe than old_close, but the recency bonus puts it first.
@@ -124,3 +122,13 @@ def test_ensure_schema_migrates_kind_check(tmp_path: Path):
         "VALUES ('P', 3, 1, 't1', 'throwback')"
     )
     assert [r[0] for r in conn.execute("SELECT kind FROM suggestions ORDER BY round")] == ["top", "throwback"]
+
+
+def test_centering_ignores_sound_that_all_tracks_share():
+    shared = np.array([10.0, 0.0, 0.0])  # Every track is "house".
+    vec = {"seed": [0, 1, 0], "same": [0, 0.9, 0.1], "other": [0, 0, 1], "pad": [0, -1, -1]}
+    ids = list(vec)
+    lib = make_lib({t: 0.1 for t in ids}, {t: (126.0, 4.0) for t in ids})
+    lib.effnet = {t: shared + np.array(v, dtype=float) for t, v in vec.items()}
+    out = signals(lib, ["seed"], ["same", "other"])
+    assert out["effnet"][0] > 0.5 > out["effnet"][1]

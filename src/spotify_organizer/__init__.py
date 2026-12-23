@@ -105,7 +105,7 @@ def suggest(playlist: str, days: int, folds: int, seed: int) -> None:
         s = p["signals"]
         rank_note = f"rank {p['rank'] + 1}" if p["rank"] is not None else ""
         print(
-            f"  {pos:>2}. {p['kind']:<8} harsh {s['harsh']:.2f} party {s['party']:.2f} "
+            f"  {pos:>2}. {p['kind']:<9} sim {s['effnet']:.2f} harsh {s['harsh']:.2f} "
             f"{r['bpm']:>5.1f}  {artists} - {r['name']}  [{style}] {rank_note}"
         )
 
