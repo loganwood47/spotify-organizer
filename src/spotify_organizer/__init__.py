@@ -153,13 +153,25 @@ def main() -> None:
         url, added = export_approved(Spotify(), connect(), args.playlist)
         print(f"Added {added} tracks to {suggestions_name(args.playlist)!r}: {url}")
     elif args.command == "analyze":
+        from spotify_organizer.api import Spotify
         from spotify_organizer.audio import analyze_tracks, download_previews
         from spotify_organizer.db import connect
         from spotify_organizer.deezer import match_tracks
 
         conn = connect()
         every = [r[0] for r in conn.execute("SELECT track_id FROM liked ORDER BY added_at DESC")]
-        every += [r[0] for r in conn.execute("SELECT DISTINCT track_id FROM playlist_items")]
+        # Playlists the user owns are taste seeds. Followed playlists (often huge) are skipped.
+        me = Spotify().get("/me")["id"]
+        every += [
+            r[0]
+            for r in conn.execute(
+                """
+                SELECT DISTINCT pi.track_id FROM playlist_items pi
+                JOIN playlists p ON p.id = pi.playlist_id WHERE p.owner_id = ?
+                """,
+                (me,),
+            )
+        ]
         every = list(dict.fromkeys(every))
         match_tracks(conn, every)
         download_previews(conn, every)
