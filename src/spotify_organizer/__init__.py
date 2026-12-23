@@ -52,27 +52,28 @@ def suggest(playlist: str, days: int, folds: int, seed: int) -> None:
     from spotify_organizer.experiment import auc, cross_validate, select_tracks
 
     conn = connect()
-    tracks = select_tracks(conn, playlist, None, days, seed)
+    tracks = select_tracks(conn, playlist, None, days=None, seed=seed)  # Rounds draw from all likes.
     every = tracks.positives + tracks.candidates
-    print(
-        f"{playlist}: {len(tracks.positives)} tracks. Candidates: {len(tracks.candidates)} likes ({days}d)."
-    )
+    print(f"{playlist}: {len(tracks.positives)} tracks. Candidates: {len(tracks.candidates)} likes.")
     match_tracks(conn, every)
     download_previews(conn, every)
     analyze_tracks(conn, every)
     lib = rank.Library.load(conn, every)
 
     positives = [t for t in tracks.positives if t in lib.ids()]
-    negatives = [t for t in tracks.candidates if t in lib.ids()]
+    negatives = [t for t in tracks.candidates if t in lib.ids() and lib.age[t] * 365.25 <= days]
 
     def cv_signals(seeds: list[str], cands: list[str]) -> dict:
         sig = rank.signals(lib, seeds, cands)
         sig["low_harsh"] = -sig.pop("harsh")
         sig["in_bpm_range"] = -sig.pop("bpm_penalty")
-        del sig["harsh_penalty"]
+        del sig["harsh_penalty"], sig["recency"]
         return sig
 
-    print(f"\n{folds}-fold holdout: {len(positives)} playlist tracks hidden among {len(negatives)} likes")
+    print(
+        f"\n{folds}-fold holdout: {len(positives)} playlist tracks hidden among "
+        f"{len(negatives)} likes from the last {days} days"
+    )
     print(f"  {'signal':<10} {'R-precision':>11} {'recall@50':>10} {'AUC':>6}")
     for name, m in cross_validate(cv_signals, positives, negatives, folds, seed).items():
         print(f"  {name:<10} {m['r_precision']:>11.2f} {m['recall_at_50']:>10.2f} {m['auc']:>6.2f}")
@@ -80,10 +81,13 @@ def suggest(playlist: str, days: int, folds: int, seed: int) -> None:
     labels = {t: v for t, v in rank.reviewed(conn, playlist).items() if t in lib.ids() and v != "borderline"}
     if labels:
         ids = list(labels)
-        truth = np.array([labels[t] != "no" for t in ids])
         sig = cv_signals(positives, ids)
-        print(f"\nPrevious reviews ({truth.sum()} fit, {(~truth).sum()} no): AUC per signal")
-        print("  " + "  ".join(f"{name} {auc(v, truth):.2f}" for name, v in sig.items()))
+        for label, truth in [
+            ("vibe fit (add + fit_dislike vs no)", np.array([labels[t] != "no" for t in ids])),
+            ("would add (add vs rest)", np.array([labels[t] == "add" for t in ids])),
+        ]:
+            print(f"\nPrevious reviews, {label}, n={len(ids)}: AUC per signal")
+            print("  " + "  ".join(f"{name} {auc(v, truth):.2f}" for name, v in sig.items()))
 
     picks = rank.build_round(conn, lib, playlist, tracks.positives, tracks.candidates)
     number = rank.save_round(conn, playlist, picks)
@@ -115,7 +119,12 @@ def main() -> None:
     commands.add_parser("stats", help="Show library counts")
     sg = commands.add_parser("suggest", help="Evaluate signals and save a round of suggestions to review")
     sg.add_argument("--playlist", default="Disco Vibes")
-    sg.add_argument("--days", type=int, default=365, help="Use likes added within this many days")
+    sg.add_argument(
+        "--days",
+        type=int,
+        default=1095,
+        help="Holdout test pool: likes added within this many days (current taste)",
+    )
     sg.add_argument("--folds", type=int, default=5)
     sg.add_argument("--seed", type=int, default=0)
     exp = commands.add_parser(

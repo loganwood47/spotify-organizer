@@ -4,8 +4,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from spotify_organizer import rank
 from spotify_organizer.db import connect, upsert_track
-from spotify_organizer.rank import SCHEMA, Library, record_reviews, signals, song_key
+from spotify_organizer.rank import SCHEMA, Library, ensure_schema, record_reviews, signals, song_key
 from tests.test_sync import track
 
 ARTISTS = json.dumps([{"id": "a", "name": "FISHER"}])
@@ -29,12 +30,15 @@ def test_song_key_keeps_remixes_distinct():
     assert song_key("Favour - Chris Lake Remix", ARTISTS) != ("fisher", "favour")
 
 
-def make_lib(harsh: dict[str, float], bpm: dict[str, tuple[float, float]]) -> Library:
+def make_lib(
+    harsh: dict[str, float], bpm: dict[str, tuple[float, float]], age: dict[str, float] | None = None
+) -> Library:
     moods = {
         t: {"aggressive": h, "theme:party": 0.1, "theme:happy": 0.1, "theme:upbeat": 0.1}
         for t, h in harsh.items()
     }
-    return Library({t: np.array([1.0, 0.0]) for t in harsh}, moods, bpm)
+    age = {t: 1.0 for t in harsh} | (age or {})
+    return Library({t: np.array([1.0, 0.0]) for t in harsh}, moods, bpm, age)
 
 
 def test_harsh_penalty_only_above_playlist_range():
@@ -75,3 +79,48 @@ def test_record_reviews_maps_positions_to_latest_round(tmp_path: Path):
     )
     with pytest.raises(SystemExit):
         record_reviews(conn, "P", ["1=maybe"])
+
+
+def test_recency_ranks_newer_like_higher_at_equal_vibe():
+    ids = ["s1", "s2", "new", "old"]
+    lib = make_lib({t: 0.1 for t in ids}, {t: (126.0, 4.0) for t in ids}, {"new": 0.5, "old": 8.0})
+    out = signals(lib, ["s1", "s2"], ["new", "old"])
+    assert out["vibe"][0] == out["vibe"][1]
+    assert out["combined"][0] > out["combined"][1]
+
+
+def test_build_round_adds_best_old_fits_as_throwbacks(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(rank, "TOP", 1)
+    monkeypatch.setattr(rank, "BOUNDARY", 0)
+    conn = connect(tmp_path / "db.sqlite")
+    ids = ["seed", "new", "old_close", "old_mid", "old_far"]
+    for tid in ids:
+        upsert_track(conn, track(tid))
+    angle = {"seed": 0.0, "new": 0.6, "old_close": 0.1, "old_mid": 0.3, "old_far": 1.2}
+    lib = make_lib(
+        {t: 0.1 for t in ids},
+        {t: (126.0, 4.0) for t in ids},
+        {"new": 0.1} | {t: 6.0 for t in ids if t.startswith("old")},
+    )
+    lib.effnet = {t: np.array([np.cos(a), np.sin(a)]) for t, a in angle.items()}
+    picks = rank.build_round(conn, lib, "P", ["seed"], ids[1:])
+    assert [(p["track_id"], p["kind"]) for p in picks] == [
+        ("new", "top"),  # Lower vibe than old_close, but the recency bonus puts it first.
+        ("old_close", "throwback"),
+        ("old_mid", "throwback"),
+    ]
+
+
+def test_ensure_schema_migrates_kind_check(tmp_path: Path):
+    conn = connect(tmp_path / "db.sqlite")
+    upsert_track(conn, track("t1"))
+    conn.execute(SCHEMA.replace(", 'throwback'", ""))
+    conn.execute(
+        "INSERT INTO suggestions (playlist, round, position, track_id, kind) VALUES ('P', 2, 1, 't1', 'top')"
+    )
+    ensure_schema(conn)
+    conn.execute(
+        "INSERT INTO suggestions (playlist, round, position, track_id, kind) "
+        "VALUES ('P', 3, 1, 't1', 'throwback')"
+    )
+    assert [r[0] for r in conn.execute("SELECT kind FROM suggestions ORDER BY round")] == ["top", "throwback"]

@@ -25,7 +25,7 @@ class TrackSet:
 
 
 def select_tracks(
-    conn: sqlite3.Connection, playlist: str, sample: int | None, days: int, seed: int
+    conn: sqlite3.Connection, playlist: str, sample: int | None, days: int | None, seed: int
 ) -> TrackSet:
     positives = [
         r[0]
@@ -44,8 +44,8 @@ def select_tracks(
     recent = [
         r[0]
         for r in conn.execute(
-            "SELECT track_id FROM liked WHERE added_at >= datetime('now', ?) ORDER BY track_id",
-            (f"-{days} days",),
+            "SELECT track_id FROM liked WHERE ? IS NULL OR added_at >= datetime('now', ?) ORDER BY track_id",
+            (days, f"-{days} days"),
         )
         if r[0] not in excluded
     ]

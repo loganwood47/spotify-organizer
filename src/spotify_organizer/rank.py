@@ -8,6 +8,10 @@ Signals for each candidate:
            High energy is fine (Favour scores 0.12). Harshness is not.
 - bpm:     penalized outside the playlist's 10th-90th percentile range (plus a small margin).
            Detections with low confidence are not penalized, because they are often wrong.
+- recency: 2^(-years since the like / 3). Taste changes: in round 4, "right vibe, but I don't like
+           it" picks were liked 3.6 years ago on average, "add" picks 2.1 years ago.
+           Throwback picks (likes older than 3 years, ranked without recency) keep old songs that
+           still work in each round.
 
 Review rounds 1-2 chose these signals. CLAP text "vibe" prompts ranked sunny but slow tracks
 too high (AUC 0.37 on 38 reviews), so CLAP is not used. The weights are fixed, not fitted:
@@ -28,7 +32,8 @@ PARTY_THEMES = ("theme:party", "theme:happy", "theme:upbeat")
 HARSH_PERCENTILE = 90
 BPM_PERCENTILES, BPM_MARGIN, BPM_SCALE = (10, 90), 2.0, 4.0  # BPM_SCALE: BPM off-range per penalty unit
 MIN_BPM_CONFIDENCE = 2.0  # RhythmExtractor2013 confidence (0-5.3). Below this, BPM is unreliable.
-TOP, BOUNDARY = 15, 5
+RECENCY_HALF_LIFE, RECENCY_WEIGHT = 3.0, 2.0  # years; weight in z-score units of the vibe score
+TOP, BOUNDARY, THROWBACK = 15, 5, 2
 BOUNDARY_RANKS = (30, 80)  # Boundary picks come from this rank range, evenly spaced.
 VERDICTS = ("add", "borderline", "fit_dislike", "no")
 
@@ -38,7 +43,7 @@ CREATE TABLE IF NOT EXISTS suggestions (
     round      INTEGER NOT NULL,
     position   INTEGER NOT NULL,
     track_id   TEXT NOT NULL REFERENCES tracks(id),
-    kind       TEXT NOT NULL CHECK (kind IN ('top', 'boundary', 'version')),
+    kind       TEXT NOT NULL CHECK (kind IN ('top', 'boundary', 'version', 'throwback')),
     score      REAL,
     signals    TEXT,  -- JSON {signal: value}
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -69,6 +74,7 @@ class Library:
     effnet: dict[str, np.ndarray]
     moods: dict[str, dict[str, float]]
     bpm: dict[str, tuple[float, float]]  # (bpm, confidence)
+    age: dict[str, float]  # years since the like (or since added to a playlist, if not liked)
 
     @classmethod
     def load(cls, conn: sqlite3.Connection, track_ids: list[str]) -> Library:
@@ -81,10 +87,25 @@ class Library:
             track_ids,
         ).fetchall()
         rows = [r for r in rows if r[0] in effnet]
+        added = dict(
+            conn.execute(
+                f"""
+                WITH added AS (
+                    SELECT track_id, added_at FROM liked
+                    UNION ALL
+                    SELECT track_id, added_at FROM playlist_items WHERE added_at IS NOT NULL
+                )
+                SELECT track_id, (julianday('now') - julianday(MIN(added_at))) / 365.25 FROM added
+                WHERE track_id IN ({",".join("?" * len(track_ids))}) GROUP BY track_id
+                """,
+                track_ids,
+            )
+        )
         return cls(
             {r[0]: effnet[r[0]] for r in rows},
             {r[0]: json.loads(r[1]) for r in rows},
             {r[0]: (r[2], r[3]) for r in rows},
+            {r[0]: added.get(r[0], np.inf) for r in rows},
         )
 
     def ids(self) -> set[str]:
@@ -114,7 +135,9 @@ def signals(lib: Library, seeds: list[str], cands: list[str]) -> dict[str, np.nd
     off_range = np.maximum.reduce([np.zeros_like(bpm), lo - bpm, bpm - hi]) / BPM_SCALE
     out["bpm_penalty"] = np.where(confidence >= MIN_BPM_CONFIDENCE, off_range, 0.0)
 
-    out["combined"] = _z(out["effnet"]) + _z(out["party"]) - out["harsh_penalty"] - out["bpm_penalty"]
+    out["vibe"] = _z(out["effnet"]) + _z(out["party"]) - out["harsh_penalty"] - out["bpm_penalty"]
+    out["recency"] = 2.0 ** (-np.array([lib.age[t] for t in cands]) / RECENCY_HALF_LIFE)
+    out["combined"] = out["vibe"] + RECENCY_WEIGHT * out["recency"]
     return out
 
 
@@ -127,7 +150,7 @@ def reviewed(conn: sqlite3.Connection, playlist: str) -> dict[str, str]:
 def build_round(
     conn: sqlite3.Connection, lib: Library, playlist: str, positives: list[str], candidates: list[str]
 ) -> list[dict]:
-    """Pick top and boundary suggestions, plus other versions of playlist songs."""
+    """Pick top, boundary, and throwback suggestions, plus other versions of playlist songs."""
     seeds = [t for t in positives if t in lib.ids()]
     done = reviewed(conn, playlist)
     every = positives + candidates
@@ -151,6 +174,9 @@ def build_round(
     lo, hi = BOUNDARY_RANKS
     boundary_ranks = np.linspace(lo, min(hi, len(pool) - 1), BOUNDARY).round().astype(int)
     picks = [(i, "top") for i in order[:TOP]] + [(order[r], "boundary") for r in boundary_ranks]
+    chosen = {int(i) for i, _ in picks}
+    old = [int(i) for i in np.argsort(-sig["vibe"][: len(pool)]) if lib.age[pool[i]] > RECENCY_HALF_LIFE]
+    picks += [(i, "throwback") for i in [i for i in old if i not in chosen][:THROWBACK]]
     picks += [(len(pool) + i, "version") for i in range(len(versions))]
 
     ranked = pool + versions
@@ -167,8 +193,19 @@ def build_round(
     ]
 
 
-def save_round(conn: sqlite3.Connection, playlist: str, picks: list[dict]) -> int:
+def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'suggestions'").fetchone()[0]
+    if "throwback" not in sql:  # Rebuild: SQLite cannot change a CHECK constraint in place.
+        with conn:
+            conn.execute("ALTER TABLE suggestions RENAME TO suggestions_old")
+            conn.execute(SCHEMA)
+            conn.execute("INSERT INTO suggestions SELECT * FROM suggestions_old")
+            conn.execute("DROP TABLE suggestions_old")
+
+
+def save_round(conn: sqlite3.Connection, playlist: str, picks: list[dict]) -> int:
+    ensure_schema(conn)
     last = conn.execute("SELECT MAX(round) FROM suggestions WHERE playlist = ?", (playlist,)).fetchone()[0]
     number = (last or 1) + 1  # Round 1 was reviewed before rounds were saved.
     with conn:
@@ -187,7 +224,7 @@ def save_round(conn: sqlite3.Connection, playlist: str, picks: list[dict]) -> in
 
 def record_reviews(conn: sqlite3.Connection, playlist: str, entries: list[str]) -> int:
     """Record reviews for the latest round. Each entry is POSITION=VERDICT[:note]."""
-    conn.executescript(SCHEMA)
+    ensure_schema(conn)
     number = conn.execute("SELECT MAX(round) FROM suggestions WHERE playlist = ?", (playlist,)).fetchone()[0]
     if number is None:
         raise SystemExit(f"No saved suggestion round for {playlist!r}.")
