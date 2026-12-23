@@ -147,6 +147,8 @@ class Analyzer:
     def analyze(self, path: Path) -> tuple[np.ndarray, dict]:
         audio16 = self.es.MonoLoader(filename=str(path), sampleRate=16000, resampleQuality=4)()
         frames = self.effnet(audio16)
+        if len(frames) == 0:  # EffNet gives an empty list when the audio is shorter than one patch (~3 s).
+            raise RuntimeError(f"preview too short ({len(audio16) / 16000:.1f} s)")
         embedding = frames.mean(axis=0).astype(np.float32)
         style_probs = self.styles_head(frames).mean(axis=0)
         top = np.argsort(style_probs)[::-1][:TOP_STYLES]
