@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS suggestions (
     round      INTEGER NOT NULL,
     position   INTEGER NOT NULL,
     track_id   TEXT NOT NULL REFERENCES tracks(id),
-    kind       TEXT NOT NULL CHECK (kind IN ('top', 'boundary', 'version', 'throwback')),
+    kind       TEXT NOT NULL CHECK (kind IN ('top', 'boundary', 'version', 'throwback', 'spot')),
     score      REAL,
     signals    TEXT,  -- JSON {signal: value}
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -124,33 +124,51 @@ def _z(x: np.ndarray) -> np.ndarray:
     return (x - x.mean()) / (x.std() or 1.0)
 
 
-def signals(lib: Library, seeds: list[str], cands: list[str]) -> dict[str, np.ndarray]:
-    """Raw signals, penalties, and the combined score for each candidate."""
+def _unit(x: np.ndarray) -> np.ndarray:
+    norm = np.linalg.norm(x, axis=-1, keepdims=True)
+    return x / np.where(norm == 0, 1.0, norm)
 
-    def unit(x: np.ndarray) -> np.ndarray:
-        norm = np.linalg.norm(x, axis=-1, keepdims=True)
-        return x / np.where(norm == 0, 1.0, norm)
 
-    centroid = unit(np.mean([lib.effnet[t] for t in seeds], axis=0) - lib.center)
-    harsh = lambda ids: np.array([lib.moods[t]["aggressive"] for t in ids])  # noqa: E731
-    out = {
-        "effnet": unit(np.stack([lib.effnet[t] for t in cands]) - lib.center) @ centroid,
-        "harsh": harsh(cands),
-    }
+def _penalties(lib: Library, seeds: list[str], ids: list[str]) -> dict[str, np.ndarray]:
+    """Harshness and BPM penalties for ids, relative to the range of the seed tracks."""
+    harsh = lambda ts: np.array([lib.moods[t]["aggressive"] for t in ts])  # noqa: E731
+    out = {"harsh": harsh(ids)}
     seed_harsh = harsh(seeds)
     harsh_limit = np.percentile(seed_harsh, HARSH_PERCENTILE)
     out["harsh_penalty"] = np.maximum(0.0, out["harsh"] - harsh_limit) / (seed_harsh.std() or 1.0)
 
     lo, hi = np.percentile([lib.bpm[t][0] for t in seeds], BPM_PERCENTILES)
     lo, hi = lo - BPM_MARGIN, hi + BPM_MARGIN
-    bpm, confidence = np.array([lib.bpm[t] for t in cands]).T
+    bpm, confidence = np.array([lib.bpm[t] for t in ids]).T
     off_range = np.maximum.reduce([np.zeros_like(bpm), lo - bpm, bpm - hi]) / BPM_SCALE
     out["bpm_penalty"] = np.where(confidence >= MIN_BPM_CONFIDENCE, off_range, 0.0)
+    return out
 
+
+def signals(lib: Library, seeds: list[str], cands: list[str]) -> dict[str, np.ndarray]:
+    """Raw signals, penalties, and the combined score for each candidate."""
+    centroid = _unit(np.mean([lib.effnet[t] for t in seeds], axis=0) - lib.center)
+    out = {"effnet": _unit(np.stack([lib.effnet[t] for t in cands]) - lib.center) @ centroid}
+    out |= _penalties(lib, seeds, cands)
     out["vibe"] = _z(out["effnet"]) - out["harsh_penalty"] - out["bpm_penalty"]
     out["recency"] = 2.0 ** (-np.array([lib.age[t] for t in cands]) / RECENCY_HALF_LIFE)
     out["combined"] = out["vibe"] + RECENCY_WEIGHT * out["recency"]
     return out
+
+
+def member_vibe(lib: Library, seeds: list[str], cands: list[str]) -> np.ndarray:
+    """Vibe score of each seed track, on the same scale as signals(...)["vibe"] for cands.
+
+    Each seed is scored against the centroid of the other seeds (leave one out), so a playlist's
+    own tracks show what a real fit scores. The similarity is z-scored with the candidates' mean
+    and std, as in signals().
+    """
+    vecs = np.stack([lib.effnet[t] for t in seeds])
+    others = (vecs.sum(axis=0) - vecs) / max(len(seeds) - 1, 1)
+    sim = np.sum(_unit(vecs - lib.center) * _unit(others - lib.center), axis=1)
+    cand_sim = signals(lib, seeds, cands)["effnet"]
+    pen = _penalties(lib, seeds, seeds)
+    return (sim - cand_sim.mean()) / (cand_sim.std() or 1.0) - pen["harsh_penalty"] - pen["bpm_penalty"]
 
 
 def reviewed(conn: sqlite3.Connection, playlist: str) -> dict[str, str]:
@@ -208,7 +226,7 @@ def build_round(
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'suggestions'").fetchone()[0]
-    if "throwback" not in sql:  # Rebuild: SQLite cannot change a CHECK constraint in place.
+    if "'spot'" not in sql:  # Rebuild: SQLite cannot change a CHECK constraint in place.
         with conn:
             conn.execute("ALTER TABLE suggestions RENAME TO suggestions_old")
             conn.execute(SCHEMA)

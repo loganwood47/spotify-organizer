@@ -42,6 +42,25 @@ def stats() -> None:
         print(f"  {row['tracks']:>5} {row['liked']:>5}  {row['name']}")
 
 
+def print_round(conn, picks: list[dict]) -> None:
+    for pos, p in enumerate(picks, start=1):
+        r = conn.execute(
+            """
+            SELECT t.name, t.artists, a.bpm, a.styles FROM tracks t
+            JOIN audio_analysis a ON a.track_id = t.id WHERE t.id = ?
+            """,
+            (p["track_id"],),
+        ).fetchone()
+        artists = ", ".join(a["name"] for a in json.loads(r["artists"]))
+        style = json.loads(r["styles"])[0][0].split("---")[-1]
+        s = p["signals"]
+        rank_note = f"rank {p['rank'] + 1}" if p["rank"] is not None else ""
+        print(
+            f"  {pos:>2}. {p['kind']:<9} sim {s['effnet']:.2f} harsh {s['harsh']:.2f} "
+            f"{r['bpm']:>5.1f}  {artists} - {r['name']}  [{style}] {rank_note}"
+        )
+
+
 def suggest(playlist: str, days: int, folds: int, seed: int) -> None:
     import numpy as np
 
@@ -92,22 +111,27 @@ def suggest(playlist: str, days: int, folds: int, seed: int) -> None:
     picks = rank.build_round(conn, lib, playlist, tracks.positives, tracks.candidates)
     number = rank.save_round(conn, playlist, picks)
     print(f"\nRound {number} for {playlist}. Record with: spotify-organizer review 1=add 2=no:too dark ...")
-    for pos, p in enumerate(picks, start=1):
-        r = conn.execute(
-            """
-            SELECT t.name, t.artists, a.bpm, a.styles FROM tracks t
-            JOIN audio_analysis a ON a.track_id = t.id WHERE t.id = ?
-            """,
-            (p["track_id"],),
-        ).fetchone()
-        artists = ", ".join(a["name"] for a in json.loads(r["artists"]))
-        style = json.loads(r["styles"])[0][0].split("---")[-1]
-        s = p["signals"]
-        rank_note = f"rank {p['rank'] + 1}" if p["rank"] is not None else ""
-        print(
-            f"  {pos:>2}. {p['kind']:<9} sim {s['effnet']:.2f} harsh {s['harsh']:.2f} "
-            f"{r['bpm']:>5.1f}  {artists} - {r['name']}  [{style}] {rank_note}"
-        )
+    print_round(conn, picks)
+
+
+def run_sort(names: list[str] | None, days: int) -> None:
+    from spotify_organizer import sort as sorter
+    from spotify_organizer.db import connect
+
+    conn = connect()
+    if names:
+        sorter.set_targets(conn, names)
+    batches, cands = sorter.run(conn, days)
+    fits = {t for b in batches for t, _ in b.picks}
+    print(f"\n{len(cands)} analyzed likes from the last {days} days are in no playlist.")
+    print(f"{len(fits)} fit at least one target; {len(cands) - len(fits)} fit none.\n")
+    print(f"  {'playlist':<24} {'tracks':>6} {'batch':>6}")
+    for b in sorted(batches, key=lambda b: -len(b.picks)):
+        print(f"  {b.playlist:<24} {b.seeds:>6} {len(b.picks):>6}")
+    for b in batches:
+        if b.spot:
+            print(f"\n{b.playlist}: spot-check round {b.round} ({len(b.picks)} in batch)")
+            print_round(conn, b.spot)
 
 
 def main() -> None:
@@ -132,6 +156,9 @@ def main() -> None:
     )
     exp.add_argument("--playlist", default="Disco Vibes")
     commands.add_parser("analyze", help="Match, download, and analyze every liked song (slow, resumable)")
+    so = commands.add_parser("sort", help="Place recent unplaylisted likes into target playlists")
+    so.add_argument("--targets", nargs="+", help="Set the target playlists (saved for later runs)")
+    so.add_argument("--days", type=int, default=1095, help="Sort likes added within this many days")
     rv = commands.add_parser("review", help="Record reviews for the latest suggestion round")
     rv.add_argument(
         "entries", nargs="+", help="POSITION=VERDICT[:note]; verdict: add|borderline|fit_dislike|no"
@@ -185,6 +212,8 @@ def main() -> None:
         match_tracks(conn, every)
         download_previews(conn, every)
         analyze_tracks(conn, every)
+    elif args.command == "sort":
+        run_sort(args.targets, args.days)
     elif args.command == "review":
         from spotify_organizer.db import connect
         from spotify_organizer.rank import record_reviews

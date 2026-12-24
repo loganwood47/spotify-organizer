@@ -112,7 +112,7 @@ def test_build_round_adds_best_old_fits_as_throwbacks(tmp_path: Path, monkeypatc
 def test_ensure_schema_migrates_kind_check(tmp_path: Path):
     conn = connect(tmp_path / "db.sqlite")
     upsert_track(conn, track("t1"))
-    conn.execute(SCHEMA.replace(", 'throwback'", ""))
+    conn.execute(SCHEMA.replace(", 'throwback', 'spot'", ""))
     conn.execute(
         "INSERT INTO suggestions (playlist, round, position, track_id, kind) VALUES ('P', 2, 1, 't1', 'top')"
     )
