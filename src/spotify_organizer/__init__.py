@@ -154,7 +154,10 @@ def main() -> None:
     exp = commands.add_parser(
         "export", help="Add approved suggestions to a private '<playlist> – suggestions'"
     )
-    exp.add_argument("--playlist", default="Disco Vibes")
+    exp.add_argument("--playlist", nargs="+", default=["Disco Vibes"])
+    exp.add_argument(
+        "--batch", action="store_true", help="Also add the whole sort batch (after a spot check)"
+    )
     commands.add_parser("analyze", help="Match, download, and analyze every liked song (slow, resumable)")
     so = commands.add_parser("sort", help="Place recent unplaylisted likes into target playlists")
     so.add_argument("--targets", nargs="+", help="Set the target playlists (saved for later runs)")
@@ -186,8 +189,10 @@ def main() -> None:
         from spotify_organizer.db import connect
         from spotify_organizer.export import export_approved, suggestions_name
 
-        url, added = export_approved(Spotify(), connect(), args.playlist)
-        print(f"Added {added} tracks to {suggestions_name(args.playlist)!r}: {url}")
+        sp, conn = Spotify(), connect()
+        for playlist in args.playlist:
+            url, added = export_approved(sp, conn, playlist, args.batch)
+            print(f"Added {added} tracks to {suggestions_name(playlist)!r}: {url}")
     elif args.command == "analyze":
         from spotify_organizer.api import Spotify
         from spotify_organizer.audio import analyze_tracks, download_previews
