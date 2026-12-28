@@ -134,6 +134,25 @@ def run_sort(names: list[str] | None, days: int) -> None:
             print_round(conn, b.spot)
 
 
+def run_discover(days: int) -> None:
+    import json
+
+    from spotify_organizer import discover
+    from spotify_organizer.db import connect
+
+    conn = connect()
+    for c in discover.run(conn, days):
+        closest = ", ".join(f"{p} {s:.2f}" for p, s in c.closest)
+        overlap = ", ".join(f"{p} {n}" for p, n in c.in_playlists)
+        print(
+            f"\nCluster {c.number}: {len(c.tracks)} tracks. "
+            f"Closest playlists: {closest}. Already in: {overlap or '-'}"
+        )
+        for t in c.tracks[:6]:
+            r = conn.execute("SELECT name, artists FROM tracks WHERE id = ?", (t,)).fetchone()
+            print(f"    {', '.join(a['name'] for a in json.loads(r['artists'])[:2])} - {r['name']}")
+
+
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(prog="spotify-organizer")
@@ -162,6 +181,13 @@ def main() -> None:
     so = commands.add_parser("sort", help="Place recent unplaylisted likes into target playlists")
     so.add_argument("--targets", nargs="+", help="Set the target playlists (saved for later runs)")
     so.add_argument("--days", type=int, default=1095, help="Sort likes added within this many days")
+    ds = commands.add_parser("discover", help="Cluster recent likes to propose new playlists")
+    ds.add_argument("--days", type=int, default=1095)
+    ec = commands.add_parser("export-cluster", help="Write a saved cluster to a private playlist")
+    ec.add_argument("--cluster", type=int, required=True)
+    group = ec.add_mutually_exclusive_group(required=True)
+    group.add_argument("--name", help="Name of a new private playlist")
+    group.add_argument("--suggest-for", help="Add to '<playlist> – suggestions', minus its tracks")
     rv = commands.add_parser("review", help="Record reviews for the latest suggestion round")
     rv.add_argument(
         "entries", nargs="+", help="POSITION=VERDICT[:note]; verdict: add|borderline|fit_dislike|no"
@@ -219,6 +245,26 @@ def main() -> None:
         analyze_tracks(conn, every)
     elif args.command == "sort":
         run_sort(args.targets, args.days)
+    elif args.command == "discover":
+        run_discover(args.days)
+    elif args.command == "export-cluster":
+        from spotify_organizer.api import Spotify
+        from spotify_organizer.db import connect
+        from spotify_organizer.discover import cluster_tracks
+        from spotify_organizer.export import export_tracks, not_in_playlist, suggestions_name
+
+        conn = connect()
+        tracks = cluster_tracks(conn, args.cluster)
+        if args.suggest_for:
+            name = suggestions_name(args.suggest_for)
+            tracks, note = (
+                not_in_playlist(conn, args.suggest_for, tracks),
+                f"Suggestions for {args.suggest_for}.",
+            )
+        else:
+            name, note = args.name, "Group of liked songs found by spotify-organizer discover."
+        url, added = export_tracks(Spotify(), name, note, tracks)
+        print(f"Added {added} tracks to {name!r}: {url}")
     elif args.command == "review":
         from spotify_organizer.db import connect
         from spotify_organizer.rank import record_reviews

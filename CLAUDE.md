@@ -67,6 +67,9 @@ uv run spotify-organizer sync    # Liked Songs + playlists -> data.nosync/librar
 uv run spotify-organizer stats
 uv run spotify-organizer suggest --playlist "Disco Vibes"   # eval signals + save a review round
 uv run spotify-organizer review 1=add "2=no:too harsh"      # record verdicts for the latest round
+uv run spotify-organizer sort      # place recent unplaylisted likes; saves 10-pick spot-check rounds
+uv run spotify-organizer export --batch --playlist "Disco Vibes" ...   # after spot checks pass
+uv run spotify-organizer discover  # cluster recent likes; then export-cluster --cluster N --name "..."
 uv run ruff format --check . && uv run ruff check . && uv run pytest -q
 ```
 

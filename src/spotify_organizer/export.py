@@ -51,29 +51,47 @@ def approved(conn: sqlite3.Connection, playlist: str, batch: bool = False) -> li
     return [r[0] for r in rows]
 
 
-def export_approved(
-    sp: Spotify, conn: sqlite3.Connection, playlist: str, batch: bool = False
-) -> tuple[str, int]:
-    """Create or reuse the private suggestions playlist; add approvals it lacks. Return (url, added)."""
-    name = suggestions_name(playlist)
+def export_tracks(sp: Spotify, name: str, description: str, track_ids: list[str]) -> tuple[str, int]:
+    """Create or reuse the user's private playlist `name`; add the tracks it lacks. Return (url, added)."""
     me = sp.get("/me")["id"]
     target = next(
         (p for p in sp.paginate("/me/playlists") if p and p["name"] == name and p["owner"]["id"] == me),
         None,
     )
     if target is None:
-        target = sp.post(
-            "/me/playlists",
-            {"name": name, "public": False, "description": f"Approved suggestions for {playlist}."},
-        )
+        target = sp.post("/me/playlists", {"name": name, "public": False, "description": description})
         present: set[str] = set()
     else:
         present = {
             (i.get("item") or i.get("track") or {}).get("id")
             for i in sp.paginate(f"/playlists/{target['id']}/items")
         }
-    todo = [t for t in approved(conn, playlist, batch) if t not in present]
+    todo = [t for t in dict.fromkeys(track_ids) if t not in present]
     for i in range(0, len(todo), ADD_BATCH):
         uris = [f"spotify:track:{t}" for t in todo[i : i + ADD_BATCH]]
         sp.post(f"/playlists/{target['id']}/items", {"uris": uris})
     return target["external_urls"]["spotify"], len(todo)
+
+
+def export_approved(
+    sp: Spotify, conn: sqlite3.Connection, playlist: str, batch: bool = False
+) -> tuple[str, int]:
+    """Add approved suggestions (and the sort batch) to the private '<playlist> – suggestions'."""
+    return export_tracks(
+        sp,
+        suggestions_name(playlist),
+        f"Approved suggestions for {playlist}.",
+        approved(conn, playlist, batch),
+    )
+
+
+def not_in_playlist(conn: sqlite3.Connection, playlist: str, track_ids: list[str]) -> list[str]:
+    present = {
+        r[0]
+        for r in conn.execute(
+            "SELECT pi.track_id FROM playlist_items pi "
+            "JOIN playlists p ON p.id = pi.playlist_id WHERE p.name = ?",
+            (playlist,),
+        )
+    }
+    return [t for t in track_ids if t not in present]
